@@ -111,7 +111,7 @@ public:
         }
 
         V payload{};
-        if constexpr (std::is_same_v<V, DefaultRowPayload> || std::is_same_v<V, RowPayload<256>> || std::is_same_v<V, RowPayload<512>>) {
+        if constexpr (requires { payload.data; }) {
             for (size_t i = 0; i < schema_.columns.size(); i++) {
                 if (static_cast<int>(i) == pkIdx) continue;
                 const auto& col = schema_.columns[i];
@@ -246,7 +246,7 @@ private:
             row[pkIdx] = formatKey<K>(key);
         }
 
-        if constexpr (std::is_same_v<V, DefaultRowPayload> || std::is_same_v<V, RowPayload<256>> || std::is_same_v<V, RowPayload<512>>) {
+        if constexpr (requires { payload.data; }) {
             for (size_t i = 0; i < schema_.columns.size(); i++) {
                 if (static_cast<int>(i) == pkIdx) continue;
                 const auto& col = schema_.columns[i];

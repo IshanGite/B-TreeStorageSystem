@@ -94,6 +94,9 @@ public:
     explicit SqlEngine(const std::string& baseDir = "data")
         : tableMgr_(baseDir) {}
 
+    TableManager& getTableManager() { return tableMgr_; }
+    const TableManager& getTableManager() const { return tableMgr_; }
+
     QueryResult execute(const std::string& sql) {
         QueryResult res;
         auto start = std::chrono::high_resolution_clock::now();
@@ -152,14 +155,13 @@ public:
                 }
                 case StatementType::DESCRIBE_TABLE: {
                     auto* descStmt = static_cast<DescribeStmt*>(stmt.get());
-                    auto table = tableMgr_.getTable(descStmt->tableName);
-                    if (!table) {
+                    TableSchema schema;
+                    if (!tableMgr_.getTableSchema(descStmt->tableName, schema)) {
                         res.success = false;
                         res.message = "ERROR 1146 (42S02): Table '" + descStmt->tableName + "' doesn't exist";
                         break;
                     }
                     res.headers = {"Field", "Type", "Null", "Key", "Default", "Extra"};
-                    const auto& schema = table->getSchema();
                     for (const auto& col : schema.columns) {
                         res.rows.push_back({
                             col.name,

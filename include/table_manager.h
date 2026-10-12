@@ -43,6 +43,38 @@ public:
         return tables;
     }
 
+    bool getTableSchema(const std::string& name, TableSchema& outSchema) {
+        auto it = tableCache_.find(name);
+        if (it != tableCache_.end() && it->second) {
+            outSchema = it->second->getSchema();
+            return true;
+        }
+
+        if (!tableExists(name)) return false;
+
+        std::string folder = baseDir_ + "/" + name;
+        std::string schemaPath = folder + "/schema.dat";
+        std::string metaPath = folder + "/meta.dat";
+
+        if (std::filesystem::exists(schemaPath)) {
+            if (TableSchema::loadFromFile(schemaPath, outSchema)) {
+                return true;
+            }
+        }
+
+        if (std::filesystem::exists(metaPath)) {
+            std::ifstream ifs(metaPath, std::ios::binary);
+            TreeMetadata meta{};
+            if (ifs.read(reinterpret_cast<char*>(&meta), sizeof(meta)) &&
+                ifs.gcount() == sizeof(meta) && meta.magic == DB_META_MAGIC) {
+                outSchema = TableSchema::fromMetadata(name, meta);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     std::shared_ptr<ITable> getTable(const std::string& name) {
         auto it = tableCache_.find(name);
         if (it != tableCache_.end()) {
@@ -156,52 +188,42 @@ private:
         if (!pk) return nullptr;
 
         bool isKeyOnly = (meta && meta->valDiskSize == 1) || (schema.columns.size() == 1);
+        uint32_t payloadSize = (meta && meta->valDiskSize > 1) ? meta->valDiskSize : 256;
+
+        auto createTableWithPayload = [&]<typename KKey>() -> std::shared_ptr<ITable> {
+            if (isKeyOnly) {
+                return std::make_shared<SqlTable<KKey, char>>(schema, name);
+            }
+            if (payloadSize == 40) {
+                return std::make_shared<SqlTable<KKey, RowPayload<40>>>(schema, name);
+            } else if (payloadSize == 64) {
+                return std::make_shared<SqlTable<KKey, RowPayload<64>>>(schema, name);
+            } else if (payloadSize == 128) {
+                return std::make_shared<SqlTable<KKey, RowPayload<128>>>(schema, name);
+            } else if (payloadSize == 512) {
+                return std::make_shared<SqlTable<KKey, RowPayload<512>>>(schema, name);
+            } else {
+                return std::make_shared<SqlTable<KKey, DefaultRowPayload>>(schema, name);
+            }
+        };
 
         switch (pk->type) {
             case DataType::INT:
-                if (isKeyOnly) {
-                    return std::make_shared<SqlTable<int, char>>(schema, name);
-                } else {
-                    return std::make_shared<SqlTable<int, DefaultRowPayload>>(schema, name);
-                }
+                return createTableWithPayload.template operator()<int>();
             case DataType::BIGINT:
-                if (isKeyOnly) {
-                    return std::make_shared<SqlTable<int64_t, char>>(schema, name);
-                } else {
-                    return std::make_shared<SqlTable<int64_t, DefaultRowPayload>>(schema, name);
-                }
+                return createTableWithPayload.template operator()<int64_t>();
             case DataType::FLOAT:
-                if (isKeyOnly) {
-                    return std::make_shared<SqlTable<float, char>>(schema, name);
-                } else {
-                    return std::make_shared<SqlTable<float, DefaultRowPayload>>(schema, name);
-                }
+                return createTableWithPayload.template operator()<float>();
             case DataType::DOUBLE:
-                if (isKeyOnly) {
-                    return std::make_shared<SqlTable<double, char>>(schema, name);
-                } else {
-                    return std::make_shared<SqlTable<double, DefaultRowPayload>>(schema, name);
-                }
+                return createTableWithPayload.template operator()<double>();
             case DataType::VARCHAR:
             case DataType::CHAR:
                 if (pk->length <= 32) {
-                    if (isKeyOnly) {
-                        return std::make_shared<SqlTable<FixedString<32>, char>>(schema, name);
-                    } else {
-                        return std::make_shared<SqlTable<FixedString<32>, DefaultRowPayload>>(schema, name);
-                    }
+                    return createTableWithPayload.template operator()<FixedString<32>>();
                 } else if (pk->length <= 64) {
-                    if (isKeyOnly) {
-                        return std::make_shared<SqlTable<FixedString<64>, char>>(schema, name);
-                    } else {
-                        return std::make_shared<SqlTable<FixedString<64>, DefaultRowPayload>>(schema, name);
-                    }
+                    return createTableWithPayload.template operator()<FixedString<64>>();
                 } else {
-                    if (isKeyOnly) {
-                        return std::make_shared<SqlTable<FixedString<256>, char>>(schema, name);
-                    } else {
-                        return std::make_shared<SqlTable<FixedString<256>, DefaultRowPayload>>(schema, name);
-                    }
+                    return createTableWithPayload.template operator()<FixedString<256>>();
                 }
             default:
                 return nullptr;

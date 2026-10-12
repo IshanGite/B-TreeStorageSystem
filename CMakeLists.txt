@@ -44,6 +44,7 @@ add_executable(mysql_cli
 target_include_directories(mysql_cli PRIVATE
     include
     src/include)
+target_link_libraries(mysql_cli PRIVATE replxx)
 
 add_executable(test_sql
     src/test_sql.cpp
