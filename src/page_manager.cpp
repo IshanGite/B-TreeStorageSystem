@@ -45,6 +45,20 @@ void DiskManager::readPage(page_id_t id, char* dst) {
     file_.read(dst, PAGE_SIZE);
     if (file_.fail())
         throw runtime_error("DiskManager::readPage: read failed for page " + to_string(id));
+    reads++;
+}
+
+void DiskManager::peekPage(page_id_t id, char* dst) {
+    if (id == 0) { memcpy(dst, headerBuf_, PAGE_SIZE); return; }
+    if (id < 0 || (uint32_t)id >= header_.data().numPages)
+        throw out_of_range("DiskManager::peekPage: invalid page id " + to_string(id));
+    lock_guard<mutex> lock(fileMutex_);
+    file_.seekg(pageOffset(id));
+    file_.read(dst, PAGE_SIZE);
+    if (file_.fail()) {
+        file_.clear();
+        throw runtime_error("DiskManager::peekPage: read failed for page " + to_string(id));
+    }
 }
 
 void DiskManager::writePage(page_id_t id, const char* src) {
@@ -56,6 +70,7 @@ void DiskManager::writePage(page_id_t id, const char* src) {
     file_.flush();
     if (file_.fail())
         throw runtime_error("DiskManager::writePage: write failed for page " + to_string(id));
+    writes++;
 }
 
 page_id_t DiskManager::allocatePage() {
@@ -71,6 +86,7 @@ page_id_t DiskManager::allocatePage() {
         page_id_t nextFree;
         memcpy(&nextFree, buf, sizeof(page_id_t));
         hd.freeListHead = nextFree;
+        reads++;
     } else {
         newId = static_cast<page_id_t>(hd.numPages);
         hd.numPages++;
@@ -78,7 +94,9 @@ page_id_t DiskManager::allocatePage() {
         file_.seekp(pageOffset(newId));
         file_.write(blank, PAGE_SIZE);
         file_.flush();
+        writes++;
     }
+    allocations++;
     return newId;
 }
 
@@ -96,6 +114,8 @@ void DiskManager::deallocatePage(page_id_t id) {
     file_.flush();
 
     hd.freeListHead = id;
+    writes++;
+    deallocations++;
 }
 
 void DiskManager::flushHeader() {
@@ -103,6 +123,7 @@ void DiskManager::flushHeader() {
     file_.seekp(0);
     file_.write(headerBuf_, PAGE_SIZE);
     file_.flush();
+    writes++;
 }
 
 page_id_t DiskManager::rootPageId() const {
@@ -115,6 +136,10 @@ void DiskManager::setRootPageId(page_id_t id) {
 
 uint32_t DiskManager::numPages() const {
     return header_.data().numPages;
+}
+
+page_id_t DiskManager::freeListHead() const {
+    return header_.data().freeListHead;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -161,8 +186,10 @@ int PageManager::evict() {
             f.isDirty = false;
         }
 
-        if (f.pageId != INVALID_PAGE)
+        if (f.pageId != INVALID_PAGE) {
             pageTable_.erase(f.pageId);
+            evictions_++;
+        }
 
         lruList_.erase(std::next(it).base());
         lruPos_.erase(fi);
@@ -187,7 +214,9 @@ char* PageManager::pin(page_id_t id, LatchMode mode) {
             frameIdx = pageTable_[id];
             frames_[frameIdx].pinCount++;
             removeLRU(frameIdx);
+            hits_++;
         } else {
+            misses_++;
             frameIdx = evict();
             loadPage(id, frameIdx);
             frames_[frameIdx].pinCount = 1;
@@ -294,4 +323,45 @@ void PageManager::flushPage(page_id_t id) {
 void PageManager::setRootPageId(page_id_t id) {
     disk_.setRootPageId(id);
     disk_.flushHeader();
+}
+// ─────────────────────────────────────────────────────────────────────────────
+// Introspection — read-only helpers for the web visualiser
+// ─────────────────────────────────────────────────────────────────────────────
+
+void PageManager::peekPage(page_id_t id, char* dst) {
+    {
+        lock_guard<mutex> lock(poolMutex_);
+        auto it = pageTable_.find(id);
+        if (it != pageTable_.end()) {
+            memcpy(dst, frames_[it->second].data, PAGE_SIZE);
+            return;
+        }
+    }
+    disk_.peekPage(id, dst);
+}
+
+PoolStats PageManager::stats() const {
+    PoolStats s;
+    s.hits          = hits_;
+    s.misses        = misses_;
+    s.evictions     = evictions_;
+    s.diskReads     = disk_.reads;
+    s.diskWrites    = disk_.writes;
+    s.allocations   = disk_.allocations;
+    s.deallocations = disk_.deallocations;
+    return s;
+}
+
+std::vector<FrameInfo> PageManager::frames() {
+    lock_guard<mutex> lock(poolMutex_);
+    std::vector<FrameInfo> out(numFrames_);
+    for (int i = 0; i < numFrames_; i++) {
+        out[i].frame    = i;
+        out[i].pageId   = frames_[i].pageId;
+        out[i].pinCount = frames_[i].pinCount;
+        out[i].dirty    = frames_[i].isDirty;
+    }
+    int rank = 0;
+    for (int fi : lruList_) out[fi].lruRank = rank++;
+    return out;
 }

@@ -17,3 +17,8 @@ compile_commands.json
 *.db
 *.dat
 data/*
+
+# Web visualiser
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo

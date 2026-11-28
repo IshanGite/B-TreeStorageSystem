@@ -6,6 +6,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <queue>
+#include <algorithm>
 #include <vector>
 #include <iostream>
 #include <cstring>
@@ -871,6 +872,383 @@ void BPlusTree<K, V>::flush() {
     if (pm_) {
         pm_->flushAll();
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Introspection
+// ─────────────────────────────────────────────────────────────────────────────
+
+template<typename K, typename V>
+template<typename Fmt>
+TreeSnapshot BPlusTree<K, V>::snapshot(Fmt fmt) {
+    TreeSnapshot snap;
+    snap.root = pm_->rootPageId();
+    if (snap.root == INVALID_PAGE) return snap;
+
+    std::vector<char> buf(PAGE_SIZE);
+    std::queue<std::pair<page_id_t, int>> q;
+    std::vector<bool> seen(pm_->numPages(), false);
+    q.push({snap.root, 0});
+    while (!q.empty()) {
+        auto [pid, level] = q.front();
+        q.pop();
+        // Guard against corrupt pointers (out of range / cycles).
+        if (pid <= 0 || static_cast<uint32_t>(pid) >= seen.size() || seen[pid]) continue;
+        seen[pid] = true;
+        pm_->peekPage(pid, buf.data());
+        const PageHeader* hdr = reinterpret_cast<const PageHeader*>(buf.data());
+
+        NodeInfo n;
+        n.pageId = pid;
+        n.parent = hdr->parentPageId;
+        n.level  = level;
+        snap.height = std::max(snap.height, level + 1);
+
+        if (hdr->pageType == PageType::LEAF) {
+            LeafPage<K, V> leaf(buf.data());
+            n.isLeaf   = true;
+            n.capacity = leaf.capacity();
+            n.prev     = leaf.prev();
+            n.next     = leaf.next();
+            for (int i = 0; i < leaf.numKeys(); i++) n.keys.push_back(fmt(leaf.getKey(i)));
+        } else {
+            InternalPage<K> internal(buf.data());
+            n.capacity = internal.capacity();
+            for (int i = 0; i < internal.numKeys(); i++) n.keys.push_back(fmt(internal.getKey(i)));
+            for (int i = 0; i <= internal.numKeys(); i++) {
+                n.children.push_back(internal.getChild(i));
+                q.push({internal.getChild(i), level + 1});
+            }
+        }
+        snap.nodes.push_back(std::move(n));
+    }
+    return snap;
+}
+
+template<typename K, typename V>
+TraceResult BPlusTree<K, V>::trace(const K& lower, const K& upper, bool range) {
+    TraceResult res;
+    page_id_t currId = pm_->rootPageId();
+    if (currId == INVALID_PAGE) return res;
+
+    std::vector<char> buf(PAGE_SIZE);
+
+    // Descent — mirrors findLeaf()
+    while (true) {
+        pm_->peekPage(currId, buf.data());
+        const PageHeader* hdr = reinterpret_cast<const PageHeader*>(buf.data());
+        if (hdr->pageType == PageType::LEAF) break;
+
+        InternalPage<K> internal(buf.data());
+        TraceStep st;
+        st.pageId = currId;
+        int n = internal.numKeys();
+        int childIdx = 0;
+        for (int i = 0; i < n; i++) {
+            st.comparisons++;
+            if (internal.getKey(i) <= lower) childIdx = i + 1;
+            else break;
+        }
+        st.childIdx = childIdx;
+        res.steps.push_back(st);
+        currId = internal.getChild(childIdx);
+    }
+
+    // Leaf level — mirrors search() for points and scan() for ranges
+    bool done = false;
+    bool first = true;
+    while (currId != INVALID_PAGE && !done) {
+        pm_->peekPage(currId, buf.data());
+        LeafPage<K, V> leaf(buf.data());
+        TraceStep st;
+        st.pageId = currId;
+        st.isLeaf = true;
+        int n = leaf.numKeys();
+        int i = 0;
+        while (i < n && leaf.getKey(i) < lower) { i++; st.comparisons++; }
+        st.slotLo = i;
+        if (!range) {
+            if (i < n) st.comparisons++;
+            if (i < n && leaf.getKey(i) == lower) { st.slotHi = i; res.found = true; }
+            res.steps.push_back(st);
+            if (first) res.descentLength = static_cast<int>(res.steps.size());
+            break;
+        }
+        for (; i < n; i++) {
+            st.comparisons++;
+            if (leaf.getKey(i) <= upper) { st.slotHi = i; res.found = true; }
+            else { done = true; break; }
+        }
+        res.steps.push_back(st);
+        if (first) { res.descentLength = static_cast<int>(res.steps.size()); first = false; }
+        currId = leaf.next();
+    }
+    return res;
+}
+
+template<typename K, typename V>
+TraceResult BPlusTree<K, V>::traceFullScan() {
+    TraceResult res;
+    page_id_t currId = pm_->rootPageId();
+    if (currId == INVALID_PAGE) return res;
+    std::vector<char> buf(PAGE_SIZE);
+    while (true) {
+        pm_->peekPage(currId, buf.data());
+        const PageHeader* hdr = reinterpret_cast<const PageHeader*>(buf.data());
+        if (hdr->pageType == PageType::LEAF) break;
+        InternalPage<K> internal(buf.data());
+        TraceStep st;
+        st.pageId = currId;
+        st.childIdx = 0;
+        res.steps.push_back(st);
+        currId = internal.getChild(0);
+    }
+    res.descentLength = static_cast<int>(res.steps.size()) + 1;
+    while (currId != INVALID_PAGE) {
+        pm_->peekPage(currId, buf.data());
+        LeafPage<K, V> leaf(buf.data());
+        TraceStep st;
+        st.pageId = currId;
+        st.isLeaf = true;
+        st.slotLo = 0;
+        st.slotHi = leaf.numKeys() - 1;
+        if (leaf.numKeys() > 0) res.found = true;
+        res.steps.push_back(st);
+        currId = leaf.next();
+    }
+    return res;
+}
+
+template<typename K, typename V>
+template<typename Fmt>
+ValidationReport BPlusTree<K, V>::validate(Fmt fmt) {
+    ValidationReport rep;
+    rep.numPages = pm_->numPages();
+
+    rep.checks = {
+        {"structure",  "Page structure",   "Every pointer is in range, names its own id, and has a valid type"},
+        {"acyclic",    "No shared pages",  "Each page is reachable from exactly one parent (no cycles)"},
+        {"sorted",     "Sorted keys",      "Keys inside every page are strictly increasing"},
+        {"separators", "Separator bounds", "Every key in child i lies in [sep[i-1], sep[i]) of its parent"},
+        {"balanced",   "Balanced height",  "All leaves sit at the same depth"},
+        {"parents",    "Parent links",     "Each page's parentPageId points at the page that references it"},
+        {"occupancy",  "Occupancy",        "Non-root pages hold at least ceil(capacity/2) keys; none exceed capacity"},
+        {"leafchain",  "Leaf chain",       "prev/next links visit every leaf exactly once, in key order"},
+        {"freelist",   "Free list",        "Free pages are not in the tree, and every page is either in use or free"},
+    };
+    auto report = [&](const std::string& check, const std::string& sev, page_id_t pid, const std::string& detail) {
+        rep.issues.push_back({check, sev, pid, detail});
+        for (auto& c : rep.checks) {
+            if (c.id == check) { (sev == "error" ? c.errors : c.warnings)++; break; }
+        }
+        if (sev == "error") rep.ok = false;
+    };
+    auto pidStr = [](page_id_t p) { return std::to_string(p); };
+
+    page_id_t root = pm_->rootPageId();
+    if (root == INVALID_PAGE) return rep;   // empty tree is trivially valid
+    if (root <= 0 || static_cast<uint32_t>(root) >= rep.numPages) {
+        report("structure", "error", root, "Header root page id " + pidStr(root) + " is out of range");
+        return rep;
+    }
+
+    std::vector<int> refCount(rep.numPages, 0);
+    std::vector<page_id_t> leavesInOrder;
+    std::vector<std::pair<page_id_t, std::pair<page_id_t, page_id_t>>> leafLinks; // id -> (prev,next)
+    int leafDepth = -1;
+    std::vector<char> buf(PAGE_SIZE);
+
+    struct Frame {
+        page_id_t pid, expectedParent;
+        int depth;
+        bool hasLo, hasHi;
+        K lo, hi;
+    };
+    std::vector<Frame> stack;
+    stack.push_back({root, INVALID_PAGE, 0, false, false, K{}, K{}});
+
+    while (!stack.empty()) {
+        Frame f = stack.back();
+        stack.pop_back();
+
+        if (f.pid <= 0 || static_cast<uint32_t>(f.pid) >= rep.numPages) {
+            report("structure", "error", f.expectedParent,
+                   "Child pointer " + pidStr(f.pid) + " is out of range (file has " +
+                   std::to_string(rep.numPages) + " pages)");
+            continue;
+        }
+        if (refCount[f.pid]++ > 0) {
+            report("acyclic", "error", f.pid, "Page " + pidStr(f.pid) + " is referenced more than once");
+            continue;
+        }
+        rep.pagesVisited++;
+        rep.height = std::max(rep.height, f.depth + 1);
+
+        pm_->peekPage(f.pid, buf.data());
+        const PageHeader* hdr = reinterpret_cast<const PageHeader*>(buf.data());
+
+        if (hdr->pageId != f.pid)
+            report("structure", "error", f.pid, "Header says pageId " + pidStr(hdr->pageId) + " but page lives at " + pidStr(f.pid));
+        if (hdr->parentPageId != f.expectedParent)
+            report("parents", "error", f.pid, "parentPageId is " + pidStr(hdr->parentPageId) + ", expected " + pidStr(f.expectedParent));
+        if (hdr->pageType != PageType::LEAF && hdr->pageType != PageType::INTERNAL) {
+            report("structure", "error", f.pid, "Unexpected page type " + std::to_string((int)hdr->pageType) + " inside the tree");
+            continue;
+        }
+
+        bool isRoot = f.pid == root;
+        auto checkKeys = [&](auto& page, int n) {
+            for (int i = 0; i < n; i++) {
+                K k = page.getKey(i);
+                if (i > 0 && !(page.getKey(i - 1) < k))
+                    report("sorted", "error", f.pid, "key[" + std::to_string(i - 1) + "]=" + fmt(page.getKey(i - 1)) +
+                           " is not < key[" + std::to_string(i) + "]=" + fmt(k));
+                if (f.hasLo && k < f.lo)
+                    report("separators", "error", f.pid, "key " + fmt(k) + " is below the parent separator " + fmt(f.lo));
+                if (f.hasHi && !(k < f.hi))
+                    report("separators", "error", f.pid, "key " + fmt(k) + " is not below the parent separator " + fmt(f.hi));
+            }
+        };
+
+        if (hdr->pageType == PageType::LEAF) {
+            LeafPage<K, V> leaf(buf.data());
+            int n = leaf.numKeys();
+            rep.leaves++;
+            if (n > leaf.capacity()) {
+                report("occupancy", "error", f.pid, std::to_string(n) + " keys exceeds capacity " + std::to_string(leaf.capacity()));
+                continue;
+            }
+            rep.keys += n;
+            checkKeys(leaf, n);
+            int minKeys = (leaf.capacity() + 1) / 2;
+            if (!isRoot && n < minKeys)
+                report("occupancy", "warning", f.pid, "Leaf holds " + std::to_string(n) + " keys, minimum is " + std::to_string(minKeys));
+            if (isRoot && n == 0)
+                report("occupancy", "warning", f.pid, "Root leaf is empty");
+            if (leafDepth == -1) leafDepth = f.depth;
+            else if (leafDepth != f.depth)
+                report("balanced", "error", f.pid, "Leaf at depth " + std::to_string(f.depth) + ", others at depth " + std::to_string(leafDepth));
+            leavesInOrder.push_back(f.pid);
+            leafLinks.push_back({f.pid, {leaf.prev(), leaf.next()}});
+        } else {
+            InternalPage<K> node(buf.data());
+            int n = node.numKeys();
+            if (n > node.capacity()) {
+                report("occupancy", "error", f.pid, std::to_string(n) + " keys exceeds capacity " + std::to_string(node.capacity()));
+                continue;
+            }
+            checkKeys(node, n);
+            if (n == 0)
+                report("occupancy", "error", f.pid, "Internal page has no separators (a single child)");
+            int minKeys = (node.capacity() + 1) / 2;
+            if (!isRoot && n > 0 && n < minKeys)
+                report("occupancy", "warning", f.pid, "Internal page holds " + std::to_string(n) + " keys, minimum is " + std::to_string(minKeys));
+            // Push children right-to-left so they pop in key order.
+            for (int i = n; i >= 0; i--) {
+                Frame c;
+                c.pid = node.getChild(i);
+                c.expectedParent = f.pid;
+                c.depth = f.depth + 1;
+                c.hasLo = i > 0 || f.hasLo;
+                c.lo    = i > 0 ? node.getKey(i - 1) : f.lo;
+                c.hasHi = i < n || f.hasHi;
+                c.hi    = i < n ? node.getKey(i) : f.hi;
+                stack.push_back(c);
+            }
+        }
+    }
+
+    // Leaf chain must mirror the in-order leaf sequence.
+    for (size_t i = 0; i < leafLinks.size(); i++) {
+        page_id_t id = leafLinks[i].first;
+        page_id_t wantPrev = i == 0 ? INVALID_PAGE : leavesInOrder[i - 1];
+        page_id_t wantNext = i + 1 == leavesInOrder.size() ? INVALID_PAGE : leavesInOrder[i + 1];
+        if (leafLinks[i].second.first != wantPrev)
+            report("leafchain", "error", id, "prev is " + pidStr(leafLinks[i].second.first) + ", expected " + pidStr(wantPrev));
+        if (leafLinks[i].second.second != wantNext)
+            report("leafchain", "error", id, "next is " + pidStr(leafLinks[i].second.second) + ", expected " + pidStr(wantNext));
+    }
+    if (!leavesInOrder.empty()) {
+        // Keys must also increase across leaf boundaries.
+        for (size_t i = 0; i + 1 < leavesInOrder.size(); i++) {
+            pm_->peekPage(leavesInOrder[i], buf.data());
+            LeafPage<K, V> a(buf.data());
+            if (a.numKeys() == 0) continue;
+            K last = a.getKey(a.numKeys() - 1);
+            pm_->peekPage(leavesInOrder[i + 1], buf.data());
+            LeafPage<K, V> b(buf.data());
+            if (b.numKeys() > 0 && !(last < b.getKey(0)))
+                report("leafchain", "error", leavesInOrder[i + 1], "first key " + fmt(b.getKey(0)) +
+                       " is not greater than previous leaf's last key " + fmt(last));
+        }
+    }
+
+    // Free list vs. reachable set.
+    std::vector<bool> isFree(rep.numPages, false);
+    page_id_t fl = pm_->freeListHead();
+    int guard = 0;
+    while (fl != INVALID_PAGE) {
+        if (fl <= 0 || static_cast<uint32_t>(fl) >= rep.numPages) {
+            report("freelist", "error", fl, "Free list points at out-of-range page " + pidStr(fl));
+            break;
+        }
+        if (isFree[fl] || ++guard > static_cast<int>(rep.numPages)) {
+            report("freelist", "error", fl, "Free list contains a cycle at page " + pidStr(fl));
+            break;
+        }
+        isFree[fl] = true;
+        if (refCount[fl] > 0)
+            report("freelist", "error", fl, "Page " + pidStr(fl) + " is on the free list but still in the tree");
+        pm_->peekPage(fl, buf.data());
+        std::memcpy(&fl, buf.data(), sizeof(page_id_t));
+    }
+    for (uint32_t i = 1; i < rep.numPages; i++) {
+        if (refCount[i] == 0 && !isFree[i])
+            report("freelist", "warning", static_cast<page_id_t>(i),
+                   "Page " + std::to_string(i) + " is neither in the tree nor on the free list (leaked)");
+    }
+    return rep;
+}
+
+template<typename K, typename V>
+void BPlusTree<K, V>::pokePage(page_id_t id, int offset, const char* bytes, int len) {
+    if (offset < 0 || len < 0 || offset + len > PAGE_SIZE)
+        throw std::out_of_range("pokePage: range outside page");
+    char* raw = pm_->pin(id, LatchMode::EXCLUSIVE);
+    std::memcpy(raw + offset, bytes, len);
+    pm_->unpin(id, true, LatchMode::EXCLUSIVE);
+    pm_->flushAll();
+}
+
+template<typename K, typename V>
+page_id_t BPlusTree<K, V>::leakPage() {
+    page_id_t id;
+    char* raw = pm_->newPage(id, LatchMode::EXCLUSIVE);
+    LeafPage<K, V> leaf(raw);
+    leaf.init(id, INVALID_PAGE);
+    pm_->unpin(id, true, LatchMode::EXCLUSIVE);
+    pm_->flushAll();
+    return id;
+}
+
+template<typename K, typename V>
+PageLayout BPlusTree<K, V>::layout() {
+    PageLayout l;
+    l.headerSize          = sizeof(PageHeader);
+    l.leaf.prevOffset     = LeafPage<K, V>::PREV_OFFSET;
+    l.leaf.nextOffset     = LeafPage<K, V>::NEXT_OFFSET;
+    l.leaf.keysOffset     = LeafPage<K, V>::KEYS_OFFSET;
+    l.leaf.valuesOffset   = LeafPage<K, V>::VALUES_OFFSET;
+    l.leaf.keySize        = LeafPage<K, V>::KEY_SIZE;
+    l.leaf.valSize        = LeafPage<K, V>::VAL_SIZE;
+    l.leaf.maxKeys        = LeafPage<K, V>::MAX_KEYS;
+    l.internal.keysOffset     = InternalPage<K>::KEYS_OFFSET;
+    l.internal.childrenOffset = InternalPage<K>::CHILDREN_OFFSET;
+    l.internal.keySize        = InternalPage<K>::KEY_SIZE;
+    l.internal.maxKeys        = InternalPage<K>::MAX_KEYS;
+    l.keyType = KeyTypeInfo<K>::name;
+    l.valType = KeyTypeInfo<V>::name;
+    return l;
 }
 
 #endif // B_PLUS_TREE_IMPL_H

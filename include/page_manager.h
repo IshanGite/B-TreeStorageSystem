@@ -3,6 +3,7 @@
 
 #include "common.h"
 #include "page.h"
+#include "inspect.h"
 #include <string>
 #include <fstream>
 #include <unordered_map>
@@ -11,6 +12,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <cstring>
+#include <vector>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Frame — one slot in the buffer pool.
@@ -61,6 +63,16 @@ public:
     page_id_t rootPageId()   const;
     void      setRootPageId(page_id_t id);
     uint32_t  numPages()     const;
+    page_id_t freeListHead() const;
+
+    // ── Introspection (used by the web visualiser) ──────────────────────────
+    // Read a page without touching the I/O counters.
+    void      peekPage(page_id_t id, char* dst);
+
+    uint64_t reads         = 0;
+    uint64_t writes        = 0;
+    uint64_t allocations   = 0;
+    uint64_t deallocations = 0;
 
 private:
     std::fstream  file_;
@@ -120,6 +132,15 @@ public:
     void      setRootPageId(page_id_t id);
     int       numFrames()         const { return numFrames_; }
 
+    // ── Introspection (used by the web visualiser) ──────────────────────────
+    // peekPage copies a page's current bytes (buffer-pool copy if resident,
+    // otherwise disk) without pinning, latching, touching LRU or counters.
+    void                   peekPage(page_id_t id, char* dst);
+    uint32_t               numPages()     const { return disk_.numPages(); }
+    page_id_t              freeListHead() const { return disk_.freeListHead(); }
+    PoolStats              stats()        const;
+    std::vector<FrameInfo> frames();
+
 private:
     DiskManager disk_;
     int         numFrames_;
@@ -137,6 +158,11 @@ private:
     // Protects pageTable_, lruList_, lruPos_, and frame metadata
     // (NOT frame.data — that's protected by frame.latch)
     std::mutex poolMutex_;
+
+    // Buffer pool counters (see stats())
+    uint64_t hits_      = 0;
+    uint64_t misses_    = 0;
+    uint64_t evictions_ = 0;
 
     // Find a free frame: return frame index of an unpinned frame, evicting if needed
     // Must be called with poolMutex_ held

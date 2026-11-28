@@ -4,6 +4,7 @@
 #include "common.h"
 #include "page.h"
 #include "page_manager.h"
+#include "inspect.h"
 #include <string>
 #include <vector>
 #include <memory>
@@ -55,6 +56,35 @@ public:
     page_id_t rootPageId() const;
     std::string folderPath() const;
     void flush();
+
+    // ── Introspection (read-only; used by server/btree_server.cpp) ──────────
+    // All of these read pages through PageManager::peekPage(), so they never
+    // pin frames, reorder the LRU list or change the I/O counters.
+
+    // Every page reachable from the root, in BFS order. `fmt` turns a K into text.
+    template<typename Fmt> TreeSnapshot snapshot(Fmt fmt);
+
+    // Replays the root→leaf descent for `lower` (and, if `range`, the leaf-chain
+    // walk up to `upper`) exactly as search()/scan() perform it.
+    TraceResult trace(const K& lower, const K& upper, bool range);
+
+    // Leftmost descent followed by every leaf — the path a full scan takes.
+    TraceResult traceFullScan();
+
+    // Walks every reachable page and checks the B+ tree invariants: sorted
+    // keys, separator bounds, balanced depth, parent links, occupancy, leaf
+    // chain, and that the free list and the tree agree about which pages are
+    // in use. Read-only (peekPage).
+    template<typename Fmt> ValidationReport validate(Fmt fmt);
+
+    // Overwrite bytes of a page through the buffer pool (pin → modify → unpin
+    // dirty → flush). Used only by the visualiser's fault-injection demo.
+    void pokePage(page_id_t id, int offset, const char* bytes, int len);
+    // Allocate a page and never link it into the tree (demo: leaked page).
+    page_id_t leakPage();
+
+    PageManager& pager() { return *pm_; }
+    static PageLayout layout();
 
 private:
     std::string folderPath_;

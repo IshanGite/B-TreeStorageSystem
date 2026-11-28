@@ -11,6 +11,9 @@
 #include <iomanip>
 #include <cstring>
 #include <type_traits>
+#include <unordered_set>
+#include <unordered_map>
+#include <filesystem>
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Type conversion helpers
@@ -67,6 +70,22 @@ public:
     virtual bool deletePoint(const std::string& keyStr) = 0;
     virtual void printTree() = 0;
     virtual void flush() = 0;
+
+    // ── Introspection for the web visualiser (read-only) ────────────────────
+    virtual TreeSnapshot snapshot() = 0;
+    virtual TraceResult  tracePoint(const std::string& keyStr) = 0;
+    virtual TraceResult  traceRange(const std::string& lowerStr, const std::string& upperStr) = 0;
+    virtual TraceResult  traceFullScan() = 0;
+    virtual PageLayout   layout() const = 0;
+    virtual PoolStats    poolStats() = 0;
+    virtual std::vector<FrameInfo> frames() = 0;
+    virtual int          poolSize() = 0;
+    virtual bool         peekPage(page_id_t id, std::vector<char>& out) = 0;
+    virtual std::vector<std::vector<std::string>> decodeLeaf(page_id_t id) = 0;
+    virtual DiskInfo     diskInfo() = 0;
+    virtual ValidationReport validate() = 0;
+    virtual void         pokePage(page_id_t id, int offset, const std::vector<char>& bytes) = 0;
+    virtual page_id_t    leakPage() = 0;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -233,6 +252,110 @@ public:
 
     void flush() override {
         tree_->flush();
+    }
+
+    // ── Introspection ────────────────────────────────────────────────────────
+    TreeSnapshot snapshot() override {
+        return tree_->snapshot([](const K& k) { return formatKey<K>(k); });
+    }
+
+    TraceResult tracePoint(const std::string& keyStr) override {
+        K key;
+        try { key = parseKey<K>(keyStr); } catch (...) { return {}; }
+        return tree_->trace(key, key, false);
+    }
+
+    TraceResult traceRange(const std::string& lowerStr, const std::string& upperStr) override {
+        K lo, hi;
+        try { lo = parseKey<K>(lowerStr); hi = parseKey<K>(upperStr); } catch (...) { return {}; }
+        return tree_->trace(lo, hi, true);
+    }
+
+    TraceResult traceFullScan() override { return tree_->traceFullScan(); }
+
+    PageLayout layout() const override { return BPlusTree<K, V>::layout(); }
+
+    PoolStats poolStats() override { return tree_->pager().stats(); }
+
+    std::vector<FrameInfo> frames() override { return tree_->pager().frames(); }
+
+    int poolSize() override { return tree_->pager().numFrames(); }
+
+    bool peekPage(page_id_t id, std::vector<char>& out) override {
+        if (id < 0 || static_cast<uint32_t>(id) >= tree_->pager().numPages()) return false;
+        out.assign(PAGE_SIZE, 0);
+        tree_->pager().peekPage(id, out.data());
+        return true;
+    }
+
+    std::vector<std::vector<std::string>> decodeLeaf(page_id_t id) override {
+        std::vector<std::vector<std::string>> rows;
+        std::vector<char> buf;
+        if (!peekPage(id, buf)) return rows;
+        const PageHeader* hdr = reinterpret_cast<const PageHeader*>(buf.data());
+        if (hdr->pageType != PageType::LEAF) return rows;
+        LeafPage<K, V> leaf(buf.data());
+        for (int i = 0; i < leaf.numKeys(); i++) {
+            rows.push_back(decodeRow(leaf.getKey(i), leaf.getValue(i)));
+        }
+        return rows;
+    }
+
+    void pokePage(page_id_t id, int offset, const std::vector<char>& bytes) override {
+        tree_->pokePage(id, offset, bytes.data(), static_cast<int>(bytes.size()));
+    }
+
+    page_id_t leakPage() override { return tree_->leakPage(); }
+
+    ValidationReport validate() override {
+        return tree_->validate([](const K& k) { return formatKey<K>(k); });
+    }
+
+    DiskInfo diskInfo() override {
+        DiskInfo info;
+        PageManager& pm   = tree_->pager();
+        info.numPages     = pm.numPages();
+        info.root         = pm.rootPageId();
+        info.freeListHead = pm.freeListHead();
+        std::error_code ec;
+        auto sz = std::filesystem::file_size(tree_->folderPath() + "/tree.db", ec);
+        info.fileBytes = ec ? 0 : static_cast<uint64_t>(sz);
+
+        std::vector<char> buf(PAGE_SIZE);
+
+        // Free pages store the next free page id in their first 4 bytes.
+        std::unordered_map<page_id_t, page_id_t> freeNext;
+        page_id_t f = info.freeListHead;
+        while (f != INVALID_PAGE && f > 0 && static_cast<uint32_t>(f) < info.numPages &&
+               !freeNext.count(f)) {
+            pm.peekPage(f, buf.data());
+            page_id_t nxt;
+            std::memcpy(&nxt, buf.data(), sizeof(page_id_t));
+            freeNext[f] = nxt;
+            f = nxt;
+        }
+
+        std::unordered_set<page_id_t> reachable;
+        for (const auto& n : snapshot().nodes) reachable.insert(n.pageId);
+
+        for (uint32_t i = 0; i < info.numPages; i++) {
+            DiskPageInfo p;
+            p.pageId = static_cast<page_id_t>(i);
+            if (i == 0) {
+                p.kind = "header";
+            } else if (freeNext.count(p.pageId)) {
+                p.kind = "free";
+                p.nextFree = freeNext[p.pageId];
+            } else {
+                pm.peekPage(p.pageId, buf.data());
+                const PageHeader* hdr = reinterpret_cast<const PageHeader*>(buf.data());
+                p.numKeys = hdr->numKeys;
+                if (!reachable.count(p.pageId)) p.kind = "orphan";
+                else p.kind = (hdr->pageType == PageType::LEAF) ? "leaf" : "internal";
+            }
+            info.pages.push_back(p);
+        }
+        return info;
     }
 
 private:
