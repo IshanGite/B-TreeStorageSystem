@@ -17,6 +17,16 @@
 #define CPPHTTPLIB_FORM_URL_ENCODED_PAYLOAD_MAX_LENGTH (16 * 1024 * 1024)
 #include "../third_party/httplib.h"
 
+// On Linux, httplib pulls in <resolv.h> → <arpa/nameser_compat.h>, which
+// #defines legacy DNS opcode names such as DELETE and ADD as macros. They
+// would rewrite StatementType::DELETE below, so drop them here.
+#ifdef DELETE
+#undef DELETE
+#endif
+#ifdef ADD
+#undef ADD
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cstring>
